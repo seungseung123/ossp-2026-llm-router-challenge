@@ -68,25 +68,6 @@ _SIMPLE_TRANSFORM = re.compile(
     r"요약|바꾸|번역|나열|추출)\b",
     re.IGNORECASE,
 )
-# 한국어는 조사·어미가 붙어 단어 경계(\b)가 생기지 않으므로 경계 없이 찾습니다.
-_QUANTIFIER = re.compile(
-    r"\b(?:all|some|every|any|none|each|both|neither)\b|모든|어떤|아무|전부|각각",
-    re.IGNORECASE,
-)
-_NEGATION = re.compile(
-    r"\b(?:not|no|never|cannot|nothing|without)\b|않|아닌|아니|없",
-    re.IGNORECASE,
-)
-_COUNTERFACTUAL = re.compile(
-    r"\b(?:if|suppose|assuming|otherwise)\b|만약|였다면|라면|한다면",
-    re.IGNORECASE,
-)
-_ACRONYM = re.compile(r"\b[A-Z]{2,6}\b")
-_NUM_UNIT = re.compile(
-    r"\d+(?:\.\d+)?\s*(?:mg|kg|km|cm|mm|ms|GHz|MHz|kHz|GB|MB|KB)\b",
-    re.IGNORECASE,
-)
-
 # --- 데이터셋 유형 (prompt 문자열만 사용) -----------------------------------
 # label_source/type_scores/type_vector는 인자가 prompt 문자열뿐입니다.
 # episode_id, split, 출처 메타데이터를 인자로 추가하지 마십시오. 규정상 모델
@@ -187,6 +168,9 @@ def type_vector(prompt: str, temperature: float = 0.6) -> Tuple[float, ...]:
     return tuple(value / total for value in weights)
 
 
+# ablation으로 유형 확률·논리신호·상호작용 특징을 추가해봤으나 Train 1,760개
+# 대비 표현력이 과해 Dev 점수가 매번 낮아져 원래 14개로 되돌렸습니다. type_vector는
+# 특징이 아니라 예산 안전계수(유형별 계수, 등급별 마진) 계산에만 쓰입니다.
 DENSE_FEATURE_NAMES = (
     "log_character_count",
     "log_word_count",
@@ -202,17 +186,6 @@ DENSE_FEATURE_NAMES = (
     "program_analysis",
     "log_multi_constraint_count",
     "simple_transform",
-    # 난이도 축 신호. 0~2 눈금으로 뭉뚱그리지 않고 원본 개수를 그대로 씁니다.
-    "log_quantifier_count",
-    "log_negation_count",
-    "log_counterfactual_count",
-    "log_acronym_count",
-    "log_num_unit_count",
-    # 유형 soft 확률. 순서는 TYPES와 같아야 합니다.
-    *(f"type_{type_id}" for type_id in TYPES),
-    # 상호작용. 승급 비용 배수가 유형·길이에 따라 크게 달라 곱이 필요합니다.
-    "logic_x_log_length",
-    *(f"type_{type_id}_x_log_length" for type_id in TYPES),
 )
 
 
@@ -231,6 +204,7 @@ class HashRegexArtifact:
     log_cost_heads: Mapping[str, LinearHead]
     global_margins: Mapping[str, float]
     type_safety_coefficients: Mapping[str, Mapping[str, float]]
+    premium_coefficient_sensitivity: float
     policy_id: str
     policy_digest: str
     training_summary: Mapping[str, Any]
@@ -289,21 +263,6 @@ def raw_feature_vector(episode: Episode, hash_bins: int) -> Tuple[float, ...]:
         math.log1p(len(_MULTI_CONSTRAINT.findall(text))),
         float(bool(_SIMPLE_TRANSFORM.search(text))),
     )
-    # 순서는 DENSE_FEATURE_NAMES와 정확히 같아야 합니다.
-    quantifiers = len(_QUANTIFIER.findall(text))
-    negations = len(_NEGATION.findall(text))
-    types = type_vector(text)
-    log_length = math.log1p(len(text))
-    extra = (
-        math.log1p(quantifiers),
-        math.log1p(negations),
-        math.log1p(len(_COUNTERFACTUAL.findall(text))),
-        math.log1p(len(_ACRONYM.findall(text))),
-        math.log1p(len(_NUM_UNIT.findall(text))),
-        *types,
-        math.log1p(quantifiers + negations) * log_length,
-        *(probability * log_length for probability in types),
-    )
     bins = [0.0] * hash_bins
     tokens = _normalized_tokens(text)
     hashed_features = [f"w1:{token}" for token in tokens]
@@ -317,7 +276,7 @@ def raw_feature_vector(episode: Episode, hash_bins: int) -> Tuple[float, ...]:
     norm = math.sqrt(sum(value * value for value in bins))
     if norm:
         bins = [value / norm for value in bins]
-    return dense + extra + tuple(bins)
+    return dense + tuple(bins)
 
 
 def _object(value: Any, label: str) -> Mapping[str, Any]:
@@ -387,6 +346,7 @@ def parse_artifact(value: Any) -> HashRegexArtifact:
         "log_cost_heads",
         "global_margins",
         "type_safety_coefficients",
+        "premium_coefficient_sensitivity",
         "training_summary",
     )
     _exact_keys(root, expected, "artifact")
@@ -451,6 +411,15 @@ def parse_artifact(value: Any) -> HashRegexArtifact:
         if any(value < 1 for value in values.values()):
             raise ProtocolError(f"{label}의 계수는 1 이상이어야 합니다.")
         coefficients[model_id] = values
+    premium_sensitivity = _number(
+        root["premium_coefficient_sensitivity"],
+        "artifact.premium_coefficient_sensitivity",
+    )
+    # 1을 넘으면 계수를 오히려 키우고, 음수면 비용을 줄여 잡아 예산을 넘길 수 있습니다.
+    if not 0 <= premium_sensitivity <= 1:
+        raise ProtocolError(
+            "artifact.premium_coefficient_sensitivity는 0 이상 1 이하여야 합니다."
+        )
     policy_id = root["policy_id"]
     policy_digest = root["policy_sha256"]
     if not isinstance(policy_id, str) or not policy_id:
@@ -475,6 +444,7 @@ def parse_artifact(value: Any) -> HashRegexArtifact:
         },
         global_margins=margins,
         type_safety_coefficients=coefficients,
+        premium_coefficient_sensitivity=premium_sensitivity,
         policy_id=policy_id,
         policy_digest=policy_digest,
         training_summary=dict(training_summary),
@@ -524,16 +494,24 @@ def safety_coefficient(
     type_probabilities: Sequence[float],
     model_id: str,
     coefficients: Mapping[str, Mapping[str, float]],
+    sensitivity: float = 1.0,
 ) -> float:
-    """유형 확률로 가중평균한 비용 안전계수. light는 추가비용이 0이라 1.0."""
+    """유형 확률로 가중평균한 비용 안전계수. light는 추가비용이 0이라 1.0.
+
+    `sensitivity`는 계수에서 1.0을 넘는 몫, 즉 순수하게 부풀리는 부분만 줄입니다.
+    여유분이 넓은 등급은 예측이 빗나가도 흡수할 폭이 크므로 좁은 등급과 같은 강도로
+    조일 필요가 없습니다. 기본값 1.0은 원래 계수를 그대로 쓴다는 뜻이라, 값을
+    넘기지 않는 호출부는 동작이 달라지지 않습니다.
+    """
 
     table = coefficients.get(model_id)
     if table is None:
         return 1.0
-    return math.fsum(
+    raw = math.fsum(
         probability * table[type_id]
         for type_id, probability in zip(TYPES, type_probabilities)
     )
+    return 1.0 + (raw - 1.0) * sensitivity
 
 
 def select_models(
@@ -544,6 +522,7 @@ def select_models(
     budget_multiplier: float,
     global_margin: float,
     type_safety_coefficients: Mapping[str, Mapping[str, float]],
+    coefficient_sensitivity: float = 1.0,
 ) -> Tuple[Tuple[str, ...], float]:
     """Select one model per row with a batch-level Lagrangian budget.
 
@@ -562,6 +541,8 @@ def select_models(
         raise ValueError("예측과 유형 벡터는 같은 길이의 비어 있지 않은 배열이어야 합니다.")
     if not 0 <= global_margin < 1:
         raise ValueError("global_margin은 0 이상 1 미만이어야 합니다.")
+    if not 0 <= coefficient_sensitivity <= 1:
+        raise ValueError("coefficient_sensitivity는 0 이상 1 이하여야 합니다.")
     light_id = MODEL_IDS[0]
     light_total = math.fsum(row[light_id] for row in predicted_costs)
     headroom = (
@@ -575,7 +556,9 @@ def select_models(
     inflated = [
         {
             model_id: max(0.0, costs[model_id] - costs[light_id])
-            * safety_coefficient(types, model_id, type_safety_coefficients)
+            * safety_coefficient(
+                types, model_id, type_safety_coefficients, coefficient_sensitivity
+            )
             for model_id in MODEL_IDS
         }
         for costs, types in zip(predicted_costs, type_vectors)
@@ -650,6 +633,11 @@ def make_hash_regex_submission(
     # 특징 계산과 중복이지만 90초 한도에 여유가 커서 구조를 단순하게 둡니다.
     types = [type_vector(episode_text(episode)) for episode in inputs.episodes]
     margin = artifact.global_margins[tier]
+    # premium만 여유분이 3배로 넓어 예측 오차를 흡수할 폭이 크므로 계수를 덜 세게
+    # 겁니다. 나머지 등급은 1.0이라 계수를 원래대로 적용합니다.
+    sensitivity = (
+        artifact.premium_coefficient_sensitivity if tier == "premium" else 1.0
+    )
     selected, ratio = select_models(
         scores,
         costs,
@@ -657,6 +645,7 @@ def make_hash_regex_submission(
         budget_multiplier=float(policy.tiers[tier].budget_multiplier),
         global_margin=margin,
         type_safety_coefficients=artifact.type_safety_coefficients,
+        coefficient_sensitivity=sensitivity,
     )
     submission = Submission(
         schema_version=inputs.schema_version,

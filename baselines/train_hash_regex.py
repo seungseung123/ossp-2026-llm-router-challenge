@@ -51,6 +51,7 @@ MARGIN_HIGH = 0.15
 TARGET_BUDGET_USAGE = {"fast": 0.88, "balanced": 0.92, "premium": 0.92}
 MARGIN_SEARCH_MAX = 0.80
 MARGIN_SEARCH_STEPS = 76
+SENSITIVITY_SEARCH_STEPS = 51
 
 
 def _require_numpy() -> None:
@@ -423,6 +424,63 @@ def _calibrate_tier_margins(
     return margins, reports
 
 
+def _calibrate_premium_sensitivity(
+    targets: Any,
+    oof_predictions: Any,
+    texts: Sequence[str],
+    policy: RoutingPolicy,
+    type_coefficients: Mapping[str, Mapping[str, float]],
+    *,
+    margin: float,
+    target_usage: float,
+) -> Tuple[float, Mapping[str, Any]]:
+    """premium에서 유형별 계수를 얼마나 덜 세게 걸지 정합니다.
+
+    계수는 '평균 문항 기준으로 비용이 이만큼 과소추정된다'를 되돌리는 보정이라,
+    부풀린 값으로 예산을 채우면 실제 지출은 그보다 적게 나옵니다. 여유분이 좁은
+    등급에서는 그 보수성이 그대로 필요하지만, 여유분이 3배인 premium은 예측이
+    빗나가도 흡수할 폭이 넓어 같은 강도로 조이면 예산을 남긴 채 멈춥니다.
+
+    민감도를 낮출수록 계수가 1.0에 가까워져 사용률이 올라가므로, 낮은 쪽부터 훑어
+    목표 사용률을 지키는 가장 작은 값(가장 공격적인 값)을 고릅니다.
+    """
+
+    _require_numpy()
+    predicted_scores, predicted_costs = _prediction_rows(oof_predictions)
+    vectors = [hash_regex.type_vector(text) for text in texts]
+    actual = _costs_from_log(targets)
+    light_actual = float(actual[:, 0].sum())
+    multiplier = float(policy.tiers["premium"].budget_multiplier)
+    chosen = None
+    for index in range(SENSITIVITY_SEARCH_STEPS):
+        sensitivity = index / (SENSITIVITY_SEARCH_STEPS - 1)
+        selected, _predicted_ratio = hash_regex.select_models(
+            predicted_scores,
+            predicted_costs,
+            vectors,
+            budget_multiplier=multiplier,
+            global_margin=margin,
+            type_safety_coefficients=type_coefficients,
+            coefficient_sensitivity=sensitivity,
+        )
+        columns = [MODEL_IDS.index(model_id) for model_id in selected]
+        total = float(actual[np.arange(actual.shape[0]), columns].sum())
+        usage = (total / light_actual) / multiplier
+        if usage <= target_usage:
+            chosen = (sensitivity, usage, total / light_actual)
+            break
+    if chosen is None:
+        # 계수를 온전히 걸어도 목표를 못 지키면 마진 쪽에서 이미 잡고 있어야 합니다.
+        chosen = (1.0, float("nan"), float("nan"))
+    return chosen[0], {
+        "coefficient_sensitivity": chosen[0],
+        "oof_budget_usage": chosen[1],
+        "oof_budget_ratio": chosen[2],
+        "global_margin": margin,
+        "budget_multiplier": multiplier,
+    }
+
+
 def _head_dict(intercept: float, coefficients: Any) -> Mapping[str, Any]:
     return {
         "intercept": float(intercept),
@@ -440,6 +498,7 @@ def _artifact_dict(
     coefficients: Any,
     global_margins: Mapping[str, float],
     type_safety_coefficients: Mapping[str, Mapping[str, float]],
+    premium_coefficient_sensitivity: float,
     training_summary: Mapping[str, Any],
 ) -> Mapping[str, Any]:
     model_count = len(MODEL_IDS)
@@ -476,6 +535,7 @@ def _artifact_dict(
             }
             for model_id in hash_regex.UPGRADE_MODEL_IDS
         },
+        "premium_coefficient_sensitivity": float(premium_coefficient_sensitivity),
         "training_summary": dict(training_summary),
     }
 
@@ -573,6 +633,17 @@ def train(
         base_margin=margin,
         target_usage=TARGET_BUDGET_USAGE,
     )
+    premium_sensitivity, sensitivity_report = _calibrate_premium_sensitivity(
+        targets,
+        oof_predictions,
+        texts,
+        policy,
+        type_coefficients,
+        margin=global_margins["premium"],
+        target_usage=TARGET_BUDGET_USAGE["premium"],
+    )
+    #premium_sensitivity = 0.3
+    
     mean, scale, intercept, coefficients = _fit_ridge(matrix, targets, alpha)
     label_counts: Dict[str, int] = {}
     for label in labels:
@@ -597,6 +668,7 @@ def train(
         coefficients=coefficients,
         global_margins=global_margins,
         type_safety_coefficients=type_coefficients,
+        premium_coefficient_sensitivity=premium_sensitivity,
         training_summary=training_summary,
     )
     artifact = hash_regex.parse_artifact(artifact_value)
@@ -637,6 +709,7 @@ def train(
             coefficients=coefficients,
             global_margins=global_margins,
             type_safety_coefficients=type_coefficients,
+            premium_coefficient_sensitivity=premium_sensitivity,
             training_summary=training_summary,
         )
     report = {
@@ -648,6 +721,7 @@ def train(
         "alpha_objectives": alpha_diagnostics,
         "global_margins": global_margins,
         "tier_margin_calibration": margin_reports,
+        "premium_sensitivity_calibration": sensitivity_report,
         "type_safety_coefficients": type_coefficients,
         "fitted_train_self_check": fitted_report,
     }
