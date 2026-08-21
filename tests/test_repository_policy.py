@@ -657,6 +657,7 @@ class RepositoryPolicyTest(unittest.TestCase):
             "!baselines/feature_budget.py",
             "!baselines/hash_regex.py",
             "!baselines/hash-regex-public.v1.json",
+            "!baselines/hash-regex-router.v1.json",
             "!container/",
             "container/**",
             "!container/Dockerfile",

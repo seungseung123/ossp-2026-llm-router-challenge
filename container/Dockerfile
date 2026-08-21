@@ -15,7 +15,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     TMPDIR=/tmp
 
-COPY --chown=65532:65532 src container/entrypoint.py /opt/router/
+COPY --chown=65532:65532 src container/entrypoint.py baselines/hash_regex.py baselines/hash-regex-router.v1.json /opt/router/
 
 WORKDIR /opt/router
 
