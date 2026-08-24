@@ -48,7 +48,7 @@ MARGIN_HIGH = 0.15
 # 약 5%p 낙관적으로 나오고(선택 편향이 홀드아웃에서 더 크게 드러남), 채점셋에서
 # 다시 그만큼 밀릴 수 있으므로 두 단계분을 미리 뺀 값입니다. 한도에 붙여
 # 놓으면 작은 분포 차이에도 넘어가므로, 점수가 아니라 사용률로 정합니다.
-TARGET_BUDGET_USAGE = {"fast": 0.88, "balanced": 0.92, "premium": 0.92}
+TARGET_BUDGET_USAGE = {"fast": 0.85, "balanced": 0.85, "premium": 0.82}
 MARGIN_SEARCH_MAX = 0.80
 MARGIN_SEARCH_STEPS = 76
 SENSITIVITY_SEARCH_STEPS = 51
@@ -592,6 +592,31 @@ def train(
         not math.isfinite(alpha) or alpha <= 0 for alpha in alpha_candidates
     ):
         raise ValueError("ridge alpha 후보는 0보다 큰 유한한 수여야 합니다.")
+    dev_merged = False
+    if validation_input_path is not None and validation_outcomes_path is not None:
+        # Dev를 학습 표본에 합쳐 유효 표본을 1,760 -> 2,640으로 늘립니다. baseline이
+        # 실패했던 지점은 'Dev 점수를 최대화하는 설정을 고르는 탐색'이었지, Dev
+        # 행을 그냥 데이터로 쓰는 것 자체가 아닙니다. 여기서는 그런 탐색·선택
+        # 과정이 전혀 없으므로 같은 위험이 재발하지 않습니다. 다만 이 순간부터
+        # Dev는 내부에서 정답을 보여주는 홀드아웃이 아니게 되므로, 이후의 안전성
+        # 확인은 저장소 밖 K-fold 스크립트로만 할 수 있습니다.
+        validation_inputs = load_input(validation_input_path)
+        validation_outcomes = load_outcomes(validation_outcomes_path)
+        inputs = InputBatch(
+            schema_version=inputs.schema_version,
+            challenge_id=inputs.challenge_id,
+            split=inputs.split,
+            episodes=inputs.episodes + validation_inputs.episodes,
+        )
+        outcomes = OutcomeBatch(
+            schema_version=outcomes.schema_version,
+            challenge_id=outcomes.challenge_id,
+            split=outcomes.split,
+            outcomes=outcomes.outcomes + validation_outcomes.outcomes,
+        )
+        dev_merged = True
+        merged_input_sha256 = _file_sha256(validation_input_path)
+        merged_outcomes_sha256 = _file_sha256(validation_outcomes_path)
     folds = min(requested_folds, len(inputs.episodes))
     texts = [episode_text(episode) for episode in inputs.episodes]
     labels = _episode_labels(inputs)
@@ -658,7 +683,18 @@ def train(
         "optimizer": "numpy-ridge-groupkfold-loso-v2",
         "label_counts": dict(sorted(label_counts.items())),
         "loso_margin": margin,
+        "dev_merged_into_training": dev_merged,
     }
+    if dev_merged:
+        # Dev가 학습 표본에 들어간 순간부터 내부에 남는 홀드아웃이 없습니다.
+        # 아래 self-check는 학습에 쓴 데이터를 다시 채점하는 적합도 확인일 뿐,
+        # 안전성·일반화 확인은 저장소 밖 K-fold 스크립트로 별도 수행해야 합니다.
+        training_summary.update(
+            {
+                "validation_input_sha256": merged_input_sha256,
+                "validation_outcomes_sha256": merged_outcomes_sha256,
+            }
+        )
     artifact_value = _artifact_dict(
         hash_bins=hash_bins,
         policy=policy,
@@ -677,41 +713,6 @@ def train(
         for tier in TIERS
     ]
     fitted_report = score_submissions(inputs, outcomes, submissions, policy)
-    validation_report = None
-    if validation_input_path is not None and validation_outcomes_path is not None:
-        # Dev는 회귀계수에도 안전계수에도 쓰지 않고 확인용으로만 채점합니다.
-        validation_inputs = load_input(validation_input_path)
-        validation_outcomes = load_outcomes(validation_outcomes_path)
-        validation_submissions = [
-            hash_regex.make_hash_regex_submission(
-                validation_inputs, policy, artifact, tier
-            ).submission
-            for tier in TIERS
-        ]
-        validation_report = score_submissions(
-            validation_inputs, validation_outcomes, validation_submissions, policy
-        )
-        training_summary.update(
-            {
-                "validation_num_episodes": len(validation_inputs.episodes),
-                "validation_input_sha256": _file_sha256(validation_input_path),
-                "validation_outcomes_sha256": _file_sha256(
-                    validation_outcomes_path
-                ),
-            }
-        )
-        artifact_value = _artifact_dict(
-            hash_bins=hash_bins,
-            policy=policy,
-            mean=mean,
-            scale=scale,
-            intercept=intercept,
-            coefficients=coefficients,
-            global_margins=global_margins,
-            type_safety_coefficients=type_coefficients,
-            premium_coefficient_sensitivity=premium_sensitivity,
-            training_summary=training_summary,
-        )
     report = {
         "report_type": "ossp-hash-regex-training-v1",
         "policy_id": policy.policy_id,
@@ -725,8 +726,6 @@ def train(
         "type_safety_coefficients": type_coefficients,
         "fitted_train_self_check": fitted_report,
     }
-    if validation_report is not None:
-        report["validation_self_check"] = validation_report
     _write_json_atomic(artifact_path, artifact_value)
     _write_json_atomic(report_path, report)
     return report
