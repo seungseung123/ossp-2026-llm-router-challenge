@@ -21,15 +21,16 @@ except ImportError:  # pragma: no cover - exercised by the CLI error path
     np = None
 
 import hash_regex
-from ossp_router.heuristic import episode_text
 from ossp_router.protocol import (
     MODEL_IDS,
     TIERS,
+    Decision,
     InputBatch,
     Outcome,
     OutcomeBatch,
     ProtocolError,
     RoutingPolicy,
+    Submission,
     load_bundled_policy,
     load_input,
     load_outcomes,
@@ -37,20 +38,6 @@ from ossp_router.protocol import (
     policy_sha256,
 )
 from ossp_router.scoring import score_submissions
-
-
-# 한 유형의 비용이 예측보다 이만큼 넘게 어긋나면 예측이 무너진 것이므로,
-# 계수를 무한정 키우는 대신 상한을 두고 마진 쪽에서 흡수합니다.
-TYPE_COEFFICIENT_CAP = 5.0
-MARGIN_LOW = 0.05
-MARGIN_HIGH = 0.15
-# 예산 한도의 이 비율 아래에 머무는 가장 작은 마진을 고릅니다. OOF 사용률은 Dev보다
-# 약 5%p 낙관적으로 나오고(선택 편향이 홀드아웃에서 더 크게 드러남), 채점셋에서
-# 다시 그만큼 밀릴 수 있으므로 두 단계분을 미리 뺀 값입니다. 한도에 붙여
-# 놓으면 작은 분포 차이에도 넘어가므로, 점수가 아니라 사용률로 정합니다.
-TARGET_BUDGET_USAGE = {"fast": 0.88, "balanced": 0.92, "premium": 0.92}
-MARGIN_SEARCH_MAX = 0.80
-MARGIN_SEARCH_STEPS = 76
 
 
 def _require_numpy() -> None:
@@ -149,10 +136,32 @@ def _predict_ridge(
     return (matrix - mean) / scale @ coefficients + intercept
 
 
+def _oof_predictions(
+    matrix: Any,
+    targets: Any,
+    *,
+    folds: int,
+    alpha: float,
+) -> Any:
+    _require_numpy()
+    rows = matrix.shape[0]
+    predictions = np.empty_like(targets)
+    fold_ids = np.arange(rows) % folds
+    for fold in range(folds):
+        validation = fold_ids == fold
+        training = ~validation
+        mean, scale, intercept, coefficients = _fit_ridge(
+            matrix[training], targets[training], alpha
+        )
+        predictions[validation] = _predict_ridge(
+            matrix[validation], mean, scale, intercept, coefficients
+        )
+    return predictions
+
+
 def _select_alpha(
     matrix: Any,
     targets: Any,
-    fold_ids: Sequence[int],
     *,
     folds: int,
     candidates: Sequence[float],
@@ -161,8 +170,8 @@ def _select_alpha(
     best = None
     diagnostics: Dict[str, float] = {}
     for alpha in candidates:
-        predictions = _oof_by_group(
-            matrix, targets, fold_ids, folds=folds, alpha=alpha
+        predictions = _oof_predictions(
+            matrix, targets, folds=folds, alpha=alpha
         )
         score_mse = float(np.mean((predictions[:, : len(MODEL_IDS)] - targets[:, : len(MODEL_IDS)]) ** 2))
         cost_mse = float(np.mean((predictions[:, len(MODEL_IDS) :] - targets[:, len(MODEL_IDS) :]) ** 2))
@@ -175,180 +184,17 @@ def _select_alpha(
     return best[1], best[2], diagnostics
 
 
-def _episode_labels(inputs: InputBatch) -> Tuple[str, ...]:
-    """프롬프트 텍스트만으로 출처 유형을 복원합니다.
-
-    공개 입력에는 문항별 출처 라벨이 없지만 9개 출처의 프롬프트 형식이 뚜렷하게
-    달라 규칙으로 되살릴 수 있습니다. AIME만은 구별할 신호가 없어
-    deepmind-math로 흡수되며, 두 유형의 승급가치가 같은 방향(둘 다 최상위)이라
-    라우팅 결정이 같은 쪽으로 갑니다.
-    """
-
-    return tuple(
-        hash_regex.label_source(episode_text(episode))
-        for episode in inputs.episodes
-    )
-
-
-def _content_folds(texts: Sequence[str], folds: int) -> Tuple[int, ...]:
-    """프롬프트 내용 해시로 fold를 나눕니다.
-
-    유형별 안전계수는 '그 유형을 학습한 모델이 같은 유형의 새 문항에서 비용을
-    얼마나 빗맞히는가'를 재야 합니다. 실제 채점셋에도 학습에서 본 유형이 대부분일
-    것이기 때문입니다. 유형을 통째로 빼는 방식은 처음 보는 유형에서의 오차를 재게
-    되는데, 그건 분포 이동이라 _loso_margin이 따로 담당합니다. 둘을 같은 방식으로
-    재면 같은 위험을 두 번 세어 필요 이상으로 조입니다.
-
-    입력 순서가 아니라 내용으로 나누므로 문항 순서가 바뀌어도 결과가 같습니다.
-    """
-
-    return tuple(hash_regex._stable_hash(text) % folds for text in texts)
-
-
-def _oof_by_group(
-    matrix: Any,
-    targets: Any,
-    fold_ids: Sequence[int],
-    *,
-    folds: int,
-    alpha: float,
-) -> Any:
-    _require_numpy()
-    predictions = np.empty_like(targets)
-    ids = np.asarray(fold_ids)
-    for fold in range(folds):
-        validation = ids == fold
-        if not validation.any() or validation.all():
-            continue
-        mean, scale, intercept, coefficients = _fit_ridge(
-            matrix[~validation], targets[~validation], alpha
-        )
-        predictions[validation] = _predict_ridge(
-            matrix[validation], mean, scale, intercept, coefficients
-        )
-    return predictions
-
-
-def _costs_from_log(values: Any) -> Any:
-    _require_numpy()
-    model_count = len(MODEL_IDS)
-    return np.exp(np.clip(values[:, model_count:], -50.0, 50.0))
-
-
-def _extra_costs(values: Any) -> Any:
-    """승급했을 때의 추가비용. light 기준이라 light 열은 빠집니다."""
-
-    costs = _costs_from_log(values)
-    return costs[:, 1:] - costs[:, :1]
-
-
-def _type_safety_coefficients(
-    targets: Any,
-    oof_predictions: Any,
-    labels: Sequence[str],
-    fold_ids: Sequence[int],
-    *,
-    folds: int,
-    cap: float,
-) -> Mapping[str, Mapping[str, float]]:
-    """유형·모델별 비용 과소추정 배수를 최악 fold 기준으로 구합니다.
-
-    문항 단위가 아니라 합계 비율로 계산합니다. 예산 제약이 합계에 걸리기
-    때문입니다. 평균이나 분위수가 아니라 최댓값을 쓰는 이유는 fold가 다섯 개뿐이라
-    분위수 추정이 불안정하고, 예산 초과 손실이 비대칭(해당 등급 0점)이기
-    때문입니다.
-    """
-
-    _require_numpy()
-    actual_extra = _extra_costs(targets)
-    predicted_extra = _extra_costs(oof_predictions)
-    ids = np.asarray(fold_ids)
-    label_array = np.asarray(labels)
-    table: Dict[str, Dict[str, float]] = {}
-    for index, model_id in enumerate(hash_regex.UPGRADE_MODEL_IDS):
-        observed: Dict[str, float] = {}
-        for label in sorted(set(labels)):
-            # 계수는 log 공간 회귀의 체계적 편향을 되돌리는 보정입니다. 안전은
-            # 등급별 사용률 목표가 따로 담당하므로, 최악 fold 대신 fold 평균을 써
-            # 같은 위험을 두 번 세지 않습니다.
-            ratios = []
-            for fold in range(folds):
-                mask = (label_array == label) & (ids == fold)
-                if not mask.any():
-                    continue
-                denominator = float(predicted_extra[mask, index].sum())
-                numerator = float(actual_extra[mask, index].sum())
-                if denominator <= 0.0 or numerator <= 0.0:
-                    continue
-                ratios.append(numerator / denominator)
-            average = sum(ratios) / len(ratios) if ratios else 1.0
-            observed[label] = min(cap, max(1.0, average))
-        # 관측되지 않은 유형과 unknown은 가장 위험한 유형으로 취급합니다.
-        fallback = max(observed.values(), default=1.0)
-        full = {type_id: observed.get(type_id, fallback) for type_id in hash_regex.TYPES}
-        full["unknown"] = fallback
-        table[model_id] = full
-    return table
-
-
-def _loso_margin(
-    matrix: Any,
-    targets: Any,
-    labels: Sequence[str],
-    *,
-    alpha: float,
-    low: float,
-    high: float,
-    already_covered: float = 1.0,
-) -> float:
-    """유형 하나를 통째로 빼고 학습해 분포 이동 여유를 잡습니다.
-
-    baseline은 Dev에서 비용비율 3.99였다가 채점셋에서 4.2로 밀려 한도를
-    넘었습니다. 이 정도 폭은 표본 노이즈보다 채점셋 구성이 공개셋과 다르다는
-    신호로 보는 편이 안전하므로, 처음 보는 유형에서의 과소추정을 여유로
-    환산합니다.
-    """
-
-    _require_numpy()
-    label_array = np.asarray(labels)
-    actual_extra = _extra_costs(targets)
-    shift = 1.0
-    for label in sorted(set(labels)):
-        held = label_array == label
-        if held.all() or not held.any():
-            continue
-        mean, scale, intercept, coefficients = _fit_ridge(
-            matrix[~held], targets[~held], alpha
-        )
-        predicted = _predict_ridge(
-            matrix[held], mean, scale, intercept, coefficients
-        )
-        denominator = float(_extra_costs(predicted).sum())
-        numerator = float(actual_extra[held].sum())
-        if denominator <= 0.0 or numerator <= 0.0:
-            continue
-        shift = max(shift, numerator / denominator)
-    # 처음 보는 유형에는 unknown 계수가 이미 곱해지므로 그만큼은 빼고 남은 몫만
-    # 마진으로 잡습니다. 그러지 않으면 같은 위험을 두 번 세게 됩니다.
-    residual = shift / max(1.0, already_covered)
-    return min(high, max(low, residual - 1.0))
-
-
 def _prediction_rows(predictions: Any) -> Tuple[Sequence[Mapping[str, float]], Sequence[Mapping[str, float]]]:
-    """행렬 예측을 select_models가 받는 문항별 매핑으로 바꿉니다."""
-
-    model_count = len(MODEL_IDS)
     scores = []
     costs = []
+    model_count = len(MODEL_IDS)
     for row in predictions:
         score_row = {
             model_id: min(1.0, max(0.0, float(row[index])))
             for index, model_id in enumerate(MODEL_IDS)
         }
         cost_row = {
-            model_id: math.exp(
-                min(50.0, max(-50.0, float(row[model_count + index])))
-            )
+            model_id: math.exp(min(50.0, max(-50.0, float(row[model_count + index]))))
             for index, model_id in enumerate(MODEL_IDS)
         }
         light = cost_row[MODEL_IDS[0]]
@@ -361,66 +207,189 @@ def _prediction_rows(predictions: Any) -> Tuple[Sequence[Mapping[str, float]], S
     return scores, costs
 
 
-def _calibrate_tier_margins(
-    targets: Any,
-    oof_predictions: Any,
-    texts: Sequence[str],
+def _submission(
+    inputs: InputBatch,
     policy: RoutingPolicy,
-    type_coefficients: Mapping[str, Mapping[str, float]],
-    *,
-    base_margin: float,
-    target_usage: Mapping[str, float],
-) -> Tuple[Mapping[str, float], Mapping[str, Any]]:
-    """등급마다 예산 사용률 목표를 지키는 가장 작은 마진을 찾습니다.
+    tier: str,
+    selected: Sequence[str],
+) -> Submission:
+    return Submission(
+        schema_version=inputs.schema_version,
+        challenge_id=inputs.challenge_id,
+        policy_id=policy.policy_id,
+        split=inputs.split,
+        tier=tier,
+        decisions=tuple(
+            Decision(episode.episode_id, model_id)
+            for episode, model_id in zip(inputs.episodes, selected)
+        ),
+    )
 
-    라그랑주 선택은 '비용 대비 점수가 좋은' 문항을 고르는데, 그건 비용이 과소추정된
-    문항을 골라내는 것과 같습니다. 그래서 평균 문항 기준으로 맞춘 계수만으로는
-    선택된 부분집합에서 모자랄 수 있고, 여유분이 작은 등급일수록 심합니다. 이
-    선택 편향은 실제로 선택을 돌려봐야 보이므로 OOF 예측으로 시뮬레이션합니다.
-    """
 
-    _require_numpy()
-    predicted_scores, predicted_costs = _prediction_rows(oof_predictions)
-    vectors = [hash_regex.type_vector(text) for text in texts]
-    actual = _costs_from_log(targets)
-    light_actual = float(actual[:, 0].sum())
-    # 아래에서 위로 훑어 목표를 지키는 가장 작은 마진을 고릅니다. 여유분이 작은
-    # 등급은 자동으로 더 조여지고, 유형별 계수가 이미 두껍게 덮는 등급은 풀립니다.
-    floor = min(base_margin, MARGIN_LOW)
-    candidates = [
-        floor + (MARGIN_SEARCH_MAX - floor) * index / (MARGIN_SEARCH_STEPS - 1)
-        for index in range(MARGIN_SEARCH_STEPS)
+def _score_one_tier(
+    inputs: InputBatch,
+    outcomes: OutcomeBatch,
+    policy: RoutingPolicy,
+    tier: str,
+    selected: Sequence[str],
+) -> Mapping[str, Any]:
+    all_light = tuple(policy.light_model_id for _episode in inputs.episodes)
+    submissions = [
+        _submission(
+            inputs,
+            policy,
+            candidate,
+            selected if candidate == tier else all_light,
+        )
+        for candidate in TIERS
     ]
-    margins: Dict[str, float] = {}
+    return score_submissions(inputs, outcomes, submissions, policy)["tiers"][tier]
+
+
+def _safety_candidates(policy: RoutingPolicy, tier: str, size: int) -> Tuple[float, ...]:
+    minimum = 1.0 / float(policy.tiers[tier].budget_multiplier)
+    if size <= 1 or minimum >= 1.0:
+        return (min(1.0, minimum),)
+    return tuple(
+        minimum + (1.0 - minimum) * index / (size - 1)
+        for index in range(size)
+    )
+
+
+def _select_safety_ratios(
+    inputs: InputBatch,
+    outcomes: OutcomeBatch,
+    policy: RoutingPolicy,
+    predictions: Any,
+    grid_size: int,
+) -> Tuple[Mapping[str, float], Mapping[str, Any]]:
+    predicted_scores, predicted_costs = _prediction_rows(predictions)
+    selected_ratios: Dict[str, float] = {}
     reports: Dict[str, Any] = {}
     for tier in TIERS:
-        multiplier = float(policy.tiers[tier].budget_multiplier)
-        chosen = None
-        for margin in candidates:
-            selected, _predicted_ratio = hash_regex.select_models(
+        best = None
+        for safety in _safety_candidates(policy, tier, grid_size):
+            selected, predicted_ratio = hash_regex.select_models(
                 predicted_scores,
                 predicted_costs,
-                vectors,
-                budget_multiplier=multiplier,
-                global_margin=margin,
-                type_safety_coefficients=type_coefficients,
+                budget_multiplier=float(policy.tiers[tier].budget_multiplier),
+                safety_ratio=safety,
             )
-            columns = [MODEL_IDS.index(model_id) for model_id in selected]
-            total = float(actual[np.arange(actual.shape[0]), columns].sum())
-            usage = (total / light_actual) / multiplier
-            if usage <= target_usage[tier]:
-                chosen = (margin, usage, total / light_actual)
+            report = _score_one_tier(inputs, outcomes, policy, tier, selected)
+            rank = (
+                Decimal(report["tier_score"]),
+                -Decimal(report["budget_ratio"]),
+                -Decimal(str(safety)),
+            )
+            if best is None or rank > best[0]:
+                best = (rank, safety, predicted_ratio, report)
+        assert best is not None
+        selected_ratios[tier] = best[1]
+        reports[tier] = {
+            "safety_ratio": best[1],
+            "predicted_budget_ratio": best[2],
+            "actual_budget_ratio": best[3]["budget_ratio"],
+            "tier_score": best[3]["tier_score"],
+            "budget_passed": best[3]["budget_passed"],
+        }
+    return selected_ratios, reports
+
+
+def _validate_fitted_safety_ratios(
+    inputs: InputBatch,
+    outcomes: OutcomeBatch,
+    policy: RoutingPolicy,
+    predictions: Any,
+    selected_ratios: Mapping[str, float],
+    grid_size: int,
+) -> Tuple[Mapping[str, float], Mapping[str, Any]]:
+    predicted_scores, predicted_costs = _prediction_rows(predictions)
+    validated: Dict[str, float] = {}
+    reports: Dict[str, Any] = {}
+    for tier in TIERS:
+        initial = selected_ratios[tier]
+        candidates = {
+            initial,
+            *(
+                value
+                for value in _safety_candidates(policy, tier, grid_size)
+                if value <= initial
+            ),
+        }
+        chosen = None
+        for safety in sorted(candidates, reverse=True):
+            selected, predicted_ratio = hash_regex.select_models(
+                predicted_scores,
+                predicted_costs,
+                budget_multiplier=float(policy.tiers[tier].budget_multiplier),
+                safety_ratio=safety,
+            )
+            report = _score_one_tier(inputs, outcomes, policy, tier, selected)
+            if report["budget_passed"]:
+                chosen = (safety, predicted_ratio, report)
                 break
         if chosen is None:
-            chosen = (MARGIN_SEARCH_MAX, float("nan"), float("nan"))
-        margins[tier] = chosen[0]
+            raise RuntimeError(f"{tier} Train 예산을 통과하는 안전계수가 없습니다.")
+        validated[tier] = chosen[0]
         reports[tier] = {
-            "global_margin": chosen[0],
-            "oof_budget_usage": chosen[1],
-            "oof_budget_ratio": chosen[2],
-            "budget_multiplier": multiplier,
+            "oof_selected_safety_ratio": initial,
+            "artifact_safety_ratio": chosen[0],
+            "predicted_budget_ratio": chosen[1],
+            "actual_budget_ratio": chosen[2]["budget_ratio"],
+            "tier_score": chosen[2]["tier_score"],
+            "budget_passed": chosen[2]["budget_passed"],
         }
-    return margins, reports
+    return validated, reports
+
+
+def _calibrate_validation_safety_ratios(
+    inputs: InputBatch,
+    outcomes: OutcomeBatch,
+    policy: RoutingPolicy,
+    artifact: hash_regex.HashRegexArtifact,
+    grid_size: int,
+) -> Tuple[Mapping[str, float], Mapping[str, Any]]:
+    if inputs.schema_version != outcomes.schema_version:
+        raise ProtocolError("Dev 입력과 outcome의 schema_version이 다릅니다.")
+    if inputs.challenge_id != outcomes.challenge_id or inputs.split != outcomes.split:
+        raise ProtocolError("Dev 입력과 outcome의 실행 메타데이터가 다릅니다.")
+    predictions = [
+        hash_regex.predict_episode(episode, artifact) for episode in inputs.episodes
+    ]
+    predicted_scores = [item[0] for item in predictions]
+    predicted_costs = [item[1] for item in predictions]
+    calibrated: Dict[str, float] = {}
+    reports: Dict[str, Any] = {}
+    for tier in TIERS:
+        best = None
+        for safety in _safety_candidates(policy, tier, grid_size):
+            selected, predicted_ratio = hash_regex.select_models(
+                predicted_scores,
+                predicted_costs,
+                budget_multiplier=float(policy.tiers[tier].budget_multiplier),
+                safety_ratio=safety,
+            )
+            report = _score_one_tier(inputs, outcomes, policy, tier, selected)
+            if not report["budget_passed"]:
+                continue
+            rank = (
+                Decimal(report["tier_score"]),
+                -Decimal(report["budget_ratio"]),
+                -Decimal(str(safety)),
+            )
+            if best is None or rank > best[0]:
+                best = (rank, safety, predicted_ratio, report)
+        if best is None:
+            raise RuntimeError(f"{tier} Dev 예산을 통과하는 안전계수가 없습니다.")
+        calibrated[tier] = best[1] * 0.93
+        reports[tier] = {
+            "safety_ratio": best[1],
+            "predicted_budget_ratio": best[2],
+            "actual_budget_ratio": best[3]["budget_ratio"],
+            "tier_score": best[3]["tier_score"],
+            "budget_passed": best[3]["budget_passed"],
+        }
+    return calibrated, reports
 
 
 def _head_dict(intercept: float, coefficients: Any) -> Mapping[str, Any]:
@@ -438,8 +407,7 @@ def _artifact_dict(
     scale: Any,
     intercept: Any,
     coefficients: Any,
-    global_margins: Mapping[str, float],
-    type_safety_coefficients: Mapping[str, Mapping[str, float]],
+    safety_ratios: Mapping[str, float],
     training_summary: Mapping[str, Any],
 ) -> Mapping[str, Any]:
     model_count = len(MODEL_IDS)
@@ -466,15 +434,8 @@ def _artifact_dict(
             )
             for index, model_id in enumerate(MODEL_IDS)
         },
-        "global_margins": {
-            tier: float(global_margins[tier]) for tier in TIERS
-        },
-        "type_safety_coefficients": {
-            model_id: {
-                type_id: float(type_safety_coefficients[model_id][type_id])
-                for type_id in hash_regex.TYPES
-            }
-            for model_id in hash_regex.UPGRADE_MODEL_IDS
+        "tier_safety_ratios": {
+            tier: float(safety_ratios[tier]) for tier in TIERS
         },
         "training_summary": dict(training_summary),
     }
@@ -514,6 +475,7 @@ def train(
     hash_bins: int,
     requested_folds: int,
     alpha_candidates: Sequence[float],
+    safety_grid_size: int,
     validation_input_path: Optional[Path] = None,
     validation_outcomes_path: Optional[Path] = None,
 ) -> Mapping[str, Any]:
@@ -526,6 +488,8 @@ def train(
         raise ValueError("학습에는 문항이 두 개 이상 필요합니다.")
     if requested_folds < 2:
         raise ValueError("OOF fold 수는 2 이상이어야 합니다.")
+    if safety_grid_size < 2:
+        raise ValueError("안전계수 grid 크기는 2 이상이어야 합니다.")
     if (validation_input_path is None) != (validation_outcomes_path is None):
         raise ValueError("Dev 입력과 outcome 경로는 함께 지정해야 합니다.")
     if not alpha_candidates or any(
@@ -533,50 +497,36 @@ def train(
     ):
         raise ValueError("ridge alpha 후보는 0보다 큰 유한한 수여야 합니다.")
     folds = min(requested_folds, len(inputs.episodes))
-    texts = [episode_text(episode) for episode in inputs.episodes]
-    labels = _episode_labels(inputs)
     matrix, targets = _training_matrix(inputs, outcomes, policy, hash_bins)
-    fold_ids = _content_folds(texts, folds)
     alpha, oof_predictions, alpha_diagnostics = _select_alpha(
         matrix,
         targets,
-        fold_ids,
         folds=folds,
         candidates=alpha_candidates,
     )
-    type_coefficients = _type_safety_coefficients(
-        targets,
-        oof_predictions,
-        labels,
-        fold_ids,
-        folds=folds,
-        cap=TYPE_COEFFICIENT_CAP,
-    )
-    margin = _loso_margin(
-        matrix,
-        targets,
-        labels,
-        alpha=alpha,
-        low=MARGIN_LOW,
-        high=MARGIN_HIGH,
-        already_covered=min(
-            type_coefficients[model_id]["unknown"]
-            for model_id in hash_regex.UPGRADE_MODEL_IDS
-        ),
-    )
-    global_margins, margin_reports = _calibrate_tier_margins(
-        targets,
-        oof_predictions,
-        texts,
+    safety_ratios, oof_reports = _select_safety_ratios(
+        inputs,
+        outcomes,
         policy,
-        type_coefficients,
-        base_margin=margin,
-        target_usage=TARGET_BUDGET_USAGE,
+        oof_predictions,
+        safety_grid_size,
     )
     mean, scale, intercept, coefficients = _fit_ridge(matrix, targets, alpha)
-    label_counts: Dict[str, int] = {}
-    for label in labels:
-        label_counts[label] = label_counts.get(label, 0) + 1
+    fitted_predictions = _predict_ridge(
+        matrix,
+        mean,
+        scale,
+        intercept,
+        coefficients,
+    )
+    safety_ratios, fitted_safety_reports = _validate_fitted_safety_ratios(
+        inputs,
+        outcomes,
+        policy,
+        fitted_predictions,
+        safety_ratios,
+        safety_grid_size,
+    )
     training_summary = {
         "num_episodes": len(inputs.episodes),
         "folds": folds,
@@ -584,40 +534,29 @@ def train(
         "hash_bins": hash_bins,
         "input_sha256": _file_sha256(input_path),
         "outcomes_sha256": _file_sha256(outcomes_path),
-        "optimizer": "numpy-ridge-groupkfold-loso-v2",
-        "label_counts": dict(sorted(label_counts.items())),
-        "loso_margin": margin,
+        "optimizer": "numpy-ridge-oof-grid-v1",
     }
-    artifact_value = _artifact_dict(
+    initial_artifact_value = _artifact_dict(
         hash_bins=hash_bins,
         policy=policy,
         mean=mean,
         scale=scale,
         intercept=intercept,
         coefficients=coefficients,
-        global_margins=global_margins,
-        type_safety_coefficients=type_coefficients,
+        safety_ratios=safety_ratios,
         training_summary=training_summary,
     )
-    artifact = hash_regex.parse_artifact(artifact_value)
-    submissions = [
-        hash_regex.make_hash_regex_submission(inputs, policy, artifact, tier).submission
-        for tier in TIERS
-    ]
-    fitted_report = score_submissions(inputs, outcomes, submissions, policy)
-    validation_report = None
+    validation_reports = None
     if validation_input_path is not None and validation_outcomes_path is not None:
-        # Dev는 회귀계수에도 안전계수에도 쓰지 않고 확인용으로만 채점합니다.
         validation_inputs = load_input(validation_input_path)
         validation_outcomes = load_outcomes(validation_outcomes_path)
-        validation_submissions = [
-            hash_regex.make_hash_regex_submission(
-                validation_inputs, policy, artifact, tier
-            ).submission
-            for tier in TIERS
-        ]
-        validation_report = score_submissions(
-            validation_inputs, validation_outcomes, validation_submissions, policy
+        initial_artifact = hash_regex.parse_artifact(initial_artifact_value)
+        safety_ratios, validation_reports = _calibrate_validation_safety_ratios(
+            validation_inputs,
+            validation_outcomes,
+            policy,
+            initial_artifact,
+            safety_grid_size,
         )
         training_summary.update(
             {
@@ -628,17 +567,22 @@ def train(
                 ),
             }
         )
-        artifact_value = _artifact_dict(
-            hash_bins=hash_bins,
-            policy=policy,
-            mean=mean,
-            scale=scale,
-            intercept=intercept,
-            coefficients=coefficients,
-            global_margins=global_margins,
-            type_safety_coefficients=type_coefficients,
-            training_summary=training_summary,
-        )
+    artifact_value = _artifact_dict(
+        hash_bins=hash_bins,
+        policy=policy,
+        mean=mean,
+        scale=scale,
+        intercept=intercept,
+        coefficients=coefficients,
+        safety_ratios=safety_ratios,
+        training_summary=training_summary,
+    )
+    artifact = hash_regex.parse_artifact(artifact_value)
+    submissions = [
+        hash_regex.make_hash_regex_submission(inputs, policy, artifact, tier).submission
+        for tier in TIERS
+    ]
+    fitted_report = score_submissions(inputs, outcomes, submissions, policy)
     report = {
         "report_type": "ossp-hash-regex-training-v1",
         "policy_id": policy.policy_id,
@@ -646,13 +590,12 @@ def train(
         "training_summary": training_summary,
         "feature_dimension": matrix.shape[1],
         "alpha_objectives": alpha_diagnostics,
-        "global_margins": global_margins,
-        "tier_margin_calibration": margin_reports,
-        "type_safety_coefficients": type_coefficients,
+        "oof_tier_selection": oof_reports,
+        "fitted_safety_validation": fitted_safety_reports,
         "fitted_train_self_check": fitted_report,
     }
-    if validation_report is not None:
-        report["validation_self_check"] = validation_report
+    if validation_reports is not None:
+        report["validation_safety_calibration"] = validation_reports
     _write_json_atomic(artifact_path, artifact_value)
     _write_json_atomic(report_path, report)
     return report
@@ -686,6 +629,7 @@ def _parser() -> argparse.ArgumentParser:
         type=_positive_float_list,
         default=_positive_float_list("0.1,1,10,100"),
     )
+    parser.add_argument("--safety-grid-size", type=int, default=121)
     return parser
 
 
@@ -706,6 +650,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             hash_bins=args.hash_bins,
             requested_folds=args.folds,
             alpha_candidates=args.alphas,
+            safety_grid_size=args.safety_grid_size,
             validation_input_path=args.validation_input,
             validation_outcomes_path=args.validation_outcomes,
         )
