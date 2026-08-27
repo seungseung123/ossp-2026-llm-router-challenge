@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "challenge_id": "ossp-2026-llm-router-challenge",
+  "repository_url": "https://github.com/fkrlssh/ossp-2026-llm-router-challenge",
+  "commit_sha": "3131172681f792f6f0fd2b780b710283e0873118",
+  "image_digest": "docker.io/fkrlssh/ossp-router@sha256:2f3daf92156ee1a8c0948674d93564c7205522197deebf9996cdb9d262025ef4",
+  "primary_license": "Apache-2.0"
+}
